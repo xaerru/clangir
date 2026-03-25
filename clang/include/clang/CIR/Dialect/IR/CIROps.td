@@ -3998,7 +3998,7 @@ def CIR_DerivedMethodOp : CIR_Op<"derived_method", [Pure]> {
 //===----------------------------------------------------------------------===//
 
 def CIR_OffloadContainerOp : CIR_Op<"offload.container",
-    [NoRegionArguments, NoTerminator]> {
+    [NoRegionArguments, NoTerminator, SymbolTable]> {
   let summary = "Container for host and device CIR modules";
   let description = [{
     `cir.offload.container` is a top-level container used to keep host and device

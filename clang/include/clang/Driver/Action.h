@@ -657,8 +657,8 @@ public:
     return A->getKind() == CIRCombineJobClass;
   }
 
-  Action *getHostAction() { return HostAction; }
-  Action *getDeviceAction() { return DeviceAction; }
+  Action *getHostAction() const { return HostAction; }
+  Action *getDeviceAction() const { return DeviceAction; }
 
   const ToolChain *getHostToolChain() const { return HostToolChain; }
   const ToolChain *getDeviceToolChain() const { return DeviceToolChain; }

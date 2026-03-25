@@ -622,6 +622,11 @@ void CIRGenAction::ExecuteAction() {
   mlir::ModuleOp MlirModule = std::move(*MlirModuleOr).release();
 
   assert(MlirModule && "Could not load module");
+
+  // TODO: Support fatbin embedding for CIR input
+  // When compiling from CIR input, we don't have ASTContext which is required
+  // by LoweringPrepare pass to generate CUDA registration code.
+
   cgConsumer->GenerateOutput(std::move(MlirModule), std::move(MlirContext));
 }
 

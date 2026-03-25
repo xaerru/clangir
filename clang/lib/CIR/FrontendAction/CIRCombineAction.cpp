@@ -1,4 +1,5 @@
 #include "clang/CIR/FrontendAction/CIRCombineAction.h"
+#include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -12,6 +13,7 @@
 #include "clang/Basic/DiagnosticFrontend.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
 #include "clang/CodeGen/BackendUtil.h"
+#include "llvm/ADT/SmallVector.h"
 
 using namespace cir;
 using namespace clang;
@@ -43,11 +45,9 @@ void CIRCombineAction::ExecuteAction() {
     Diags.Report(clang::diag::err_drv_missing_arg_mtp) << "-o";
     return;
   } else if (Fo.EmitSplit) {
-    if (Fo.CIRHostOutput.empty())
-      Diags.Report(clang::diag::err_drv_missing_arg_mtp) << "-cir-host-output";
-    if (Fo.CIRDeviceOutput.empty())
+    if (Fo.CIRHostOutput.empty() && Fo.CIRDeviceOutput.empty())
       Diags.Report(clang::diag::err_drv_missing_arg_mtp)
-          << "-cir-device-output";
+          << "-cir-host-output or -cir-device-output";
   }
 
   mlirContext->getOrLoadDialect<mlir::BuiltinDialect>();
@@ -59,6 +59,93 @@ void CIRCombineAction::ExecuteAction() {
   mlirContext->getOrLoadDialect<mlir::arith::ArithDialect>();
   mlirContext->getOrLoadDialect<mlir::omp::OpenMPDialect>();
 
+  // Check for split mode, if both inputs are the same combined CIR file
+  // This is a workaround for now, ideally split would have its own
+  // FrontendAction
+  bool isSplitMode = (Fo.CIRHostInput == Fo.CIRDeviceInput);
+
+  if (isSplitMode) {
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> CombinedInputOrErr =
+        Ci.getFileManager().getBufferForFile(Fo.CIRHostInput);
+    if (!CombinedInputOrErr) {
+      std::error_code Ec = CombinedInputOrErr.getError();
+      Diags.Report(clang::diag::err_fe_error_reading) << Fo.CIRHostInput;
+      Diags.Report(clang::diag::note_drv_command_failed_diag_msg)
+          << Ec.message();
+      return;
+    }
+
+    auto CombinedModuleOr = loadModule(**CombinedInputOrErr, *mlirContext);
+    if (mlir::failed(CombinedModuleOr)) {
+      Diags.Report(clang::diag::err_fe_error_reading)
+          << "failed to parse combined CIR module" << Fo.CIRHostInput;
+      return;
+    }
+    mlir::OwningOpRef<mlir::ModuleOp> CombinedModule =
+        std::move(*CombinedModuleOr);
+
+    auto containers =
+        llvm::to_vector(CombinedModule->getOps<cir::OffloadContainerOp>());
+    if (containers.size() != 1) {
+      Diags.Report(clang::diag::err_fe_error_reading)
+          << "expected exactly one OffloadContainerOp in combined CIR";
+      return;
+    }
+    cir::OffloadContainerOp Container = containers[0];
+
+    auto EmitCIR = [&](mlir::ModuleOp &mOp, StringRef Output) {
+      std::error_code EC;
+      llvm::raw_fd_ostream OS(Output, EC, llvm::sys::fs::OF_None);
+
+      if (EC) {
+        Diags.Report(clang::diag::err_fe_error_opening)
+            << Output << EC.message();
+        return;
+      }
+
+      if (mlir::failed(mlir::writeBytecodeToFile(mOp.getOperation(), OS))) {
+        Diags.Report(clang::diag::err_fe_error_backend) << Output;
+        return;
+      }
+      OS.flush();
+    };
+
+    mlir::ModuleOp ExtractedModule;
+    std::string TargetSymbol = !Fo.CIRDeviceOutput.empty() ? "device" : "host";
+
+    for (auto &op : Container.getBody().front()) {
+      if (auto modOp = mlir::dyn_cast<mlir::ModuleOp>(op)) {
+        if (auto symName = modOp.getSymName()) {
+          if (*symName == TargetSymbol) {
+            ExtractedModule = modOp;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!ExtractedModule) {
+      Diags.Report(clang::diag::err_fe_error_reading)
+          << "failed to find module '" << TargetSymbol << "' in combined CIR";
+      return;
+    }
+
+    // Clone the module and remove the sym_name since standalone modules don't
+    // need it
+    auto ClonedModule = mlir::cast<mlir::ModuleOp>(ExtractedModule->clone());
+    ClonedModule->removeAttr(mlir::SymbolTable::getSymbolAttrName());
+
+    if (!Fo.CIRDeviceOutput.empty()) {
+      EmitCIR(ClonedModule, Fo.CIRDeviceOutput);
+    } else if (!Fo.CIRHostOutput.empty()) {
+      EmitCIR(ClonedModule, Fo.CIRHostOutput);
+    }
+
+    ClonedModule.erase();
+    return;
+  }
+
+  // Combine mode: load separate host and device CIR files and combine them
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> HostInputOrErr =
       Ci.getFileManager().getBufferForFile(Fo.CIRHostInput);
   if (!HostInputOrErr) {
@@ -124,30 +211,43 @@ void CIRCombineAction::ExecuteAction() {
   IB.insert(HostCirModule->getOperation()->clone());
   IB.insert(DeviceCirModule->getOperation()->clone());
   auto EmitCIR = [&](mlir::ModuleOp &mOp, StringRef Output) {
-    mlir::OpPrintingFlags Flags;
-    Flags.enableDebugInfo(/*enable=*/true, /*prettyForm=*/true);
-
     std::error_code EC;
-    llvm::raw_fd_ostream OS(Output, EC, llvm::sys::fs::OF_Text);
+    llvm::raw_fd_ostream OS(Output, EC, llvm::sys::fs::OF_None);
 
     if (EC) {
       Diags.Report(clang::diag::err_fe_error_opening) << Output << EC.message();
       return;
     }
 
-    mOp.print(OS, Flags);
+    if (mlir::failed(mlir::writeBytecodeToFile(mOp.getOperation(), OS))) {
+      Diags.Report(clang::diag::err_fe_error_backend) << Output;
+      return;
+    }
+    OS.flush();
   };
 
   if (!Fo.EmitSplit) {
     EmitCIR(Combined, Fo.OutputFile);
     return;
   }
-  auto devModOr = Container.getDeviceModule();
-  if (!devModOr)
-    Container.emitError("missing device module in offload container");
-  EmitCIR(*devModOr, Fo.CIRDeviceOutput);
-  auto hostModOr = Container.getHostModule();
-  if (!hostModOr)
-    Container.emitError("missing host module in offload container");
-  EmitCIR(*hostModOr, Fo.CIRHostOutput);
+
+  // split mode
+  bool outputHost = !Fo.CIRHostOutput.empty();
+  bool outputDevice = !Fo.CIRDeviceOutput.empty();
+
+  if (outputDevice) {
+    auto devModOr = Container.getDeviceModule();
+    if (!devModOr)
+      Container.emitError("missing device module in offload container");
+    else
+      EmitCIR(*devModOr, Fo.CIRDeviceOutput);
+  }
+
+  if (outputHost) {
+    auto hostModOr = Container.getHostModule();
+    if (!hostModOr)
+      Container.emitError("missing host module in offload container");
+    else
+      EmitCIR(*hostModOr, Fo.CIRHostOutput);
+  }
 }

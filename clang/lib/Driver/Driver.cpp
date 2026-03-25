@@ -5610,10 +5610,10 @@ class ToolSelector final {
       return nullptr;
 
     Action *CurAction = *Inputs.begin();
-    llvm::errs() << "Can be collapsed " << CanBeCollapsed
-                 << " is action collapsible:"
-                 << CurAction->isCollapsingWithNextDependentActionLegal()
-                 << " Action type id:" << CurAction->getType() << "\n";
+    // llvm::errs() << "Can be collapsed " << CanBeCollapsed
+    //              << " is action collapsible:"
+    //              << CurAction->isCollapsingWithNextDependentActionLegal()
+    //              << " Action type id:" << CurAction->getType() << "\n";
     if (CanBeCollapsed &&
         !CurAction->isCollapsingWithNextDependentActionLegal())
       return nullptr;
@@ -5968,6 +5968,7 @@ InputInfoList Driver::BuildJobsForActionNoCache(
 
   InputInfoList OffloadDependencesInputInfo;
   bool BuildingForOffloadDevice = TargetDeviceOffloadKind != Action::OFK_None;
+  bool ProcessedOffloadAction = false;
   if (const OffloadAction *OA = dyn_cast<OffloadAction>(A)) {
     // The 'Darwin' toolchain is initialized only when its arguments are
     // computed. Get the default arguments for OFK_None to ensure that
@@ -6029,6 +6030,10 @@ InputInfoList Driver::BuildJobsForActionNoCache(
             ? OA->getSingleDeviceDependence(/*DoNotConsiderHostActions=*/true)
             : OA->getHostDependence();
 
+    // Mark that we processed an OffloadAction so we know to propagate
+    // dependencies
+    ProcessedOffloadAction = true;
+
     // We may have already built this action as a part of the offloading
     // toolchain, return the cached input if so.
     std::pair<const Action *, std::string> ActionTC = {
@@ -6068,6 +6073,76 @@ InputInfoList Driver::BuildJobsForActionNoCache(
     return BuildJobsForAction(C, *BAA->input_begin(), TC, ArchName, AtTopLevel,
                               MultipleArchs, LinkingOutput, CachedResults,
                               TargetDeviceOffloadKind);
+  }
+
+  if (const CombineCIRJobAction *CCJA = dyn_cast<CombineCIRJobAction>(A)) {
+    // This action should only execute once
+    // Use the host toolchain for caching
+    const ToolChain *CombineTC = CCJA->getHostToolChain();
+    const char *CombineArch = CCJA->getHostBoundArch();
+    std::pair<const Action *, std::string> NormalizedKey = {
+        A, GetTriplePlusArchString(CombineTC, CombineArch, Action::OFK_Host)};
+
+    auto CachedResult = CachedResults.find(NormalizedKey);
+    if (CachedResult != CachedResults.end()) {
+      return CachedResult->second;
+    }
+
+    InputInfoList CombineInputs;
+
+    Action *HostAction = CCJA->getHostAction();
+    const ToolChain *HostTC = CCJA->getHostToolChain();
+    const char *HostArch = CCJA->getHostBoundArch();
+    CombineInputs.append(BuildJobsForAction(C, HostAction, HostTC, HostArch,
+                                            false, false, LinkingOutput,
+                                            CachedResults, Action::OFK_Host));
+
+    Action *DeviceAction = CCJA->getDeviceAction();
+    const ToolChain *DeviceTC = CCJA->getDeviceToolChain();
+    const char *DeviceArch = CCJA->getDeviceBoundArch();
+    CombineInputs.append(BuildJobsForAction(
+        C, DeviceAction, DeviceTC, DeviceArch, false, !!DeviceArch,
+        LinkingOutput, CachedResults, DeviceAction->getOffloadingDeviceKind()));
+
+    const Tool *T = CombineTC->SelectTool(*CCJA);
+    if (!T)
+      return {InputInfo()};
+
+    const char *BaseInput = CombineInputs[0].getBaseInput();
+    for (auto &Info : CombineInputs) {
+      if (Info.isFilename()) {
+        BaseInput = Info.getBaseInput();
+        break;
+      }
+    }
+
+    const ArgList &Args =
+        C.getArgsForToolChain(CombineTC, CombineArch, Action::OFK_Host);
+    llvm::Triple EffectiveTriple =
+        llvm::Triple(CombineTC->ComputeEffectiveClangTriple(Args));
+    RegisterEffectiveTriple TripleRAII(*CombineTC, EffectiveTriple);
+
+    InputInfo Result(A,
+                     GetNamedOutputPath(C, *CCJA, BaseInput, CombineArch, false,
+                                        MultipleArchs, "-combine"),
+                     BaseInput);
+
+    T->ConstructJob(C, *CCJA, Result, CombineInputs, Args, BaseInput);
+
+    if (CCCPrintBindings && !CCGenDiagnostics) {
+      llvm::errs() << "# \"" << T->getToolChain().getTripleString() << '"'
+                   << " - \"" << T->getName() << "\", inputs: [";
+      for (unsigned i = 0, e = CombineInputs.size(); i != e; ++i) {
+        llvm::errs() << CombineInputs[i].getAsString();
+        if (i + 1 != e)
+          llvm::errs() << ", ";
+      }
+      llvm::errs() << "], output: " << Result.getAsString() << " combine "
+                   << "\n";
+    }
+
+    CachedResults[NormalizedKey] = {Result};
+    return {Result};
   }
 
   ActionList Inputs = A->getInputs();
@@ -6122,9 +6197,13 @@ InputInfoList Driver::BuildJobsForActionNoCache(
     BaseInput = InputInfos[0].getFilename();
 
   // Append outputs of offload device jobs to the input list
-  if (!OffloadDependencesInputInfo.empty())
-    InputInfos.append(OffloadDependencesInputInfo.begin(),
-                      OffloadDependencesInputInfo.end());
+  if (!OffloadDependencesInputInfo.empty()) {
+    // Don't add offload dependencies (fatbin) to SplitCIR
+    if (!isa<SplitCIRJobAction>(JA)) {
+      InputInfos.append(OffloadDependencesInputInfo.begin(),
+                        OffloadDependencesInputInfo.end());
+    }
+  }
 
   // Set the effective triple of the toolchain for the duration of this job.
   llvm::Triple EffectiveTriple;
@@ -6222,7 +6301,8 @@ InputInfoList Driver::BuildJobsForActionNoCache(
         llvm::errs() << ", ";
     }
     if (UnbundlingResults.empty())
-      llvm::errs() << "], output: " << Result.getAsString() << "\n";
+      llvm::errs() << "], output: " << Result.getAsString() << " "
+                   << A->getClassName() << "\n";
     else {
       llvm::errs() << "], outputs: [";
       for (unsigned i = 0, e = UnbundlingResults.size(); i != e; ++i) {
@@ -6239,6 +6319,16 @@ InputInfoList Driver::BuildJobsForActionNoCache(
       T->ConstructJobMultipleOutputs(C, *JA, UnbundlingResults, InputInfos,
                                      Args, LinkingOutput);
   }
+
+  // If we processed an OffloadAction in this call frame and it has device
+  // dependencies (fatbin), we need to return them along with the action's
+  // Result so they propagate to parent actions
+  if (ProcessedOffloadAction && !OffloadDependencesInputInfo.empty()) {
+    InputInfoList ResultWithOffloadDeps = {Result};
+    ResultWithOffloadDeps.append(OffloadDependencesInputInfo);
+    return ResultWithOffloadDeps;
+  }
+
   return {Result};
 }
 

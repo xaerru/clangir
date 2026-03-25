@@ -3229,10 +3229,9 @@ static bool ParseFrontendArgs(FrontendOptions &Opts, ArgList &Args,
             << "-o" << "-cir-emit-split";
 
       Opts.EmitSplit = true;
-      Opts.CIRHostOutput =
-          reqSingleInput(OPT_cir_host_output, "-cir-host-output");
-      Opts.CIRDeviceOutput =
-          reqSingleInput(OPT_cir_device_output, "-cir-device-output");
+      // In split mode, we can have one or both outputs
+      Opts.CIRHostOutput = Args.getLastArgValue(OPT_cir_host_output).str();
+      Opts.CIRDeviceOutput = Args.getLastArgValue(OPT_cir_device_output).str();
     }
   }
 

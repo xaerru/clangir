@@ -5104,7 +5104,6 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   // -ffunction-sections not being used in -E mode either for example, even
   // though it's not really used either.
   if (!isa<AssembleJobAction>(JA)) {
-    llvm::errs() << "This is a Assemble Job Action\n";
     // The args claimed here should match the args used in
     // CollectArgsForIntegratedAssembler().
     if (TC.useIntegratedAs()) {
@@ -5129,11 +5128,9 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   }
 
   if (isa<AnalyzeJobAction>(JA)) {
-    llvm::errs() << "This is a AnalyzeJob Action\n";
     assert(JA.getType() == types::TY_Plist && "Invalid output type.");
     CmdArgs.push_back("-analyze");
   } else if (isa<PreprocessJobAction>(JA)) {
-    llvm::errs() << "This is a PreprocessJobAction\n";
     if (Output.getType() == types::TY_Dependencies)
       CmdArgs.push_back("-Eonly");
     else {
@@ -5145,7 +5142,6 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
         CmdArgs.push_back("-fdirectives-only");
     }
   } else if (isa<AssembleJobAction>(JA)) {
-    llvm::errs() << "This is a AssembleJobAction\n";
     CmdArgs.push_back("-emit-obj");
 
     CollectArgsForIntegratedAssembler(C, Args, CmdArgs, D);
@@ -5153,7 +5149,6 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     // Also ignore explicit -force_cpusubtype_ALL option.
     (void)Args.hasArg(options::OPT_force__cpusubtype__ALL);
   } else if (isa<PrecompileJobAction>(JA)) {
-    llvm::errs() << "This is a PrecompileJobAction\n";
     if (JA.getType() == types::TY_Nothing)
       CmdArgs.push_back("-fsyntax-only");
     else if (JA.getType() == types::TY_ModuleFile)
@@ -5188,10 +5183,33 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     }
     if (SymbolGraphDirArg)
       SymbolGraphDirArg->render(Args, CmdArgs);
+  } else if (isa<CombineCIRJobAction>(JA)) {
+    // First input is host CIR and next is device CIR
+    CmdArgs.push_back("-cir-combine");
+    CmdArgs.push_back("-cir-host-input");
+    CmdArgs.push_back(Inputs[0].getFilename());
+    CmdArgs.push_back("-cir-device-input");
+    CmdArgs.push_back(Inputs[1].getFilename());
+  } else if (const SplitCIRJobAction *SCJA = dyn_cast<SplitCIRJobAction>(&JA)) {
+    // FIXME: Make a separate FrontendAction for split
+    // Here combined cir is passed as host and device input both
+    const char *CombinedInput = Inputs[0].getFilename();
+    CmdArgs.push_back("-cir-combine");
+    CmdArgs.push_back("-cir-emit-split");
+    CmdArgs.push_back("-cir-host-input");
+    CmdArgs.push_back(CombinedInput);
+    CmdArgs.push_back("-cir-device-input");
+    CmdArgs.push_back(CombinedInput);
+
+    if (SCJA->isHost)
+      CmdArgs.push_back("-cir-host-output");
+    else
+      CmdArgs.push_back("-cir-device-output");
+
+    CmdArgs.push_back(Output.getFilename());
   } else {
     assert((isa<CompileJobAction>(JA) || isa<BackendJobAction>(JA)) &&
            "Invalid action for clang tool.");
-    llvm::errs() << "Here accessing CompileJobAction and or BackEndJobAction\n";
     if (JA.getType() == types::TY_Nothing) {
       CmdArgs.push_back("-fsyntax-only");
     } else if (JA.getType() == types::TY_CIR) {
@@ -6019,7 +6037,7 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   // Prepare `-aux-target-cpu` and `-aux-target-feature` unless
   // `--gpu-use-aux-triple-only` is specified.
   if (!Args.getLastArg(options::OPT_gpu_use_aux_triple_only) &&
-      (IsCudaDevice || IsHIPDevice || IsSYCLDevice)) {
+      (IsCudaDevice || IsHIPDevice || IsSYCLDevice) && TC.getAuxTriple()) {
     const ArgList &HostArgs =
         C.getArgsForToolChain(nullptr, StringRef(), Action::OFK_None);
     std::string HostCPU =
@@ -7712,7 +7730,9 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   // Host-side offloading compilation receives all device-side outputs. Include
   // them in the host compilation depending on the target. If the host inputs
   // are not empty we use the new-driver scheme, otherwise use the old scheme.
-  if ((IsCuda || IsHIP) && CudaDeviceInput) {
+  if ((IsCuda || IsHIP) && CudaDeviceInput &&
+      JA.getKind() != Action::CIRSplitJobClass &&
+      JA.getKind() != Action::CIRCombineJobClass) {
     CmdArgs.push_back("-fcuda-include-gpubinary");
     CmdArgs.push_back(CudaDeviceInput->getFilename());
   } else if (!HostOffloadingInputs.empty()) {
