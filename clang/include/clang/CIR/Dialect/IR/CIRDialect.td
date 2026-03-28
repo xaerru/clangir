@@ -37,6 +37,7 @@ def CIR_Dialect : Dialect {
     static llvm::StringRef getTypeSizeInfoAttrName() { return "cir.type_size_info"; }
     static llvm::StringRef getSOBAttrName() { return "cir.sob"; }
     static llvm::StringRef getSourceLanguageAttrName() { return "cir.lang"; }
+    static llvm::StringRef getSDKVersionAttrName() { return "cir.sdk_version"; }
     static llvm::StringRef getTripleAttrName() { return "cir.triple"; }
     static llvm::StringRef getOptInfoAttrName() { return "cir.opt_info"; }
     static llvm::StringRef getUWTableAttrName() { return "cir.uwtable"; }

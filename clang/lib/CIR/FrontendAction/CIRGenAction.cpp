@@ -19,6 +19,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Pass/PassManager.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
@@ -31,6 +32,7 @@
 #include "clang/CIR/CIRGenerator.h"
 #include "clang/CIR/CIRToCIRPasses.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
+#include "clang/CIR/Dialect/Passes.h"
 #include "clang/CIR/LowerToLLVM.h"
 #include "clang/CIR/LowerToMLIR.h"
 #include "clang/CIR/Passes.h"
@@ -623,11 +625,27 @@ void CIRGenAction::ExecuteAction() {
 
   assert(MlirModule && "Could not load module");
 
-  // TODO: Support fatbin embedding for CIR input
-  // When compiling from CIR input, we don't have ASTContext which is required
-  // by LoweringPrepare pass to generate CUDA registration code.
+  // Set CUDA GPU binary handle
+  const std::string &CudaGpuBinaryFileName =
+      Ci.getCodeGenOpts().CudaGpuBinaryFileName;
+  if (!CudaGpuBinaryFileName.empty()) {
+    MlirModule->setAttr(cir::CIRDialect::getCUDABinaryHandleAttrName(),
+                        cir::CUDABinaryHandleAttr::get(MlirContext.get(),
+                                                       CudaGpuBinaryFileName));
+  }
 
-  cgConsumer->GenerateOutput(std::move(MlirModule), std::move(MlirContext));
+  // Run the LoweringPrepare pass for fatbin registration
+  mlir::PassManager pm(MlirContext.get());
+  pm.addPass(mlir::createLoweringPreparePass(nullptr));
+  pm.enableVerifier(true);
+
+  auto r = pm.run(MlirModule);
+  if (r.succeeded()) {
+    cgConsumer->GenerateOutput(std::move(MlirModule), std::move(MlirContext));
+  } else {
+    Diags.Report(clang::diag::err_fe_error_backend)
+        << "LoweringPrepare pass failed for CIR module";
+  }
 }
 
 namespace cir {

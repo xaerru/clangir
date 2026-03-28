@@ -200,6 +200,11 @@ CIRGenModule::CIRGenModule(mlir::MLIRContext &mlirContext,
       cir::SourceLanguageAttr::get(&mlirContext, getCIRSourceLanguage()));
   theModule->setAttr(cir::CIRDialect::getTripleAttrName(),
                      builder.getStringAttr(getTriple().str()));
+  theModule->setAttr(
+      cir::CIRDialect::getSDKVersionAttrName(),
+      cir::SDKVersionAttr::get(
+          &mlirContext,
+          astContext.getTargetInfo().getSDKVersion().getAsString()));
 
   if (cgo.OptimizationLevel > 0 || cgo.OptimizeSize > 0)
     theModule->setAttr(cir::CIRDialect::getOptInfoAttrName(),
@@ -4386,6 +4391,10 @@ cir::SourceLanguage CIRGenModule::getCIRSourceLanguage() {
 
   if (opts.OpenCL && !opts.OpenCLCPlusPlus)
     return CIRLang::OpenCLC;
+  if (opts.CUDA)
+    return CIRLang::CUDA;
+  if (opts.HIP)
+    return CIRLang::HIP;
 
   if (opts.CPlusPlus || opts.CPlusPlus11 || opts.CPlusPlus14 ||
       opts.CPlusPlus17 || opts.CPlusPlus20 || opts.CPlusPlus23 ||

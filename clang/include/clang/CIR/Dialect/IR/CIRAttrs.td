@@ -61,7 +61,9 @@ class CIR_UnitAttr<string name, string attrMnemonic, list<Trait> traits = []>
 def CIR_SourceLanguage : CIR_I32EnumAttr<"SourceLanguage", "source language", [
   I32EnumAttrCase<"C", 1, "c">,
   I32EnumAttrCase<"CXX", 2, "cxx">,
-  I32EnumAttrCase<"OpenCLC", 3, "opencl_c">
+  I32EnumAttrCase<"OpenCLC", 3, "opencl_c">,
+  I32EnumAttrCase<"CUDA", 4, "cuda">,
+  I32EnumAttrCase<"HIP", 5, "hip">,
 ]> {
   // The enum attr class is defined in `CIR_SourceLanguageAttr` below,
   // so that it can define extra class methods.
@@ -89,7 +91,22 @@ def CIR_SourceLanguageAttr : CIR_EnumAttr<CIR_SourceLanguage, "lang"> {
     bool isC() const { return getValue() == SourceLanguage::C; }
     bool isCXX() const { return getValue() == SourceLanguage::CXX; }
     bool isOpenCLC() const { return getValue() == SourceLanguage::OpenCLC; }
+    bool isCUDA() const { return getValue() == SourceLanguage::CUDA; }
+    bool isHIP() const { return getValue() == SourceLanguage::HIP; }
   }];
+}
+
+//===----------------------------------------------------------------------===//
+// SDKVersionAttr
+//===----------------------------------------------------------------------===//
+def CIR_SDKVersion : CIR_Attr<"SDKVersion", "sdk_version"> {
+  let summary = "SDK version";
+  let parameters = (ins StringRefParameter<"">:$version);
+  let description = [{
+    Represents the SDK version of the target.
+    ```
+  }];
+  let assemblyFormat = "`<` $version `>`";
 }
 
 //===----------------------------------------------------------------------===//

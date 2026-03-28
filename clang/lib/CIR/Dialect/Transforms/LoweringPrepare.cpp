@@ -149,6 +149,12 @@ struct LoweringPreparePass : public LoweringPrepareBase<LoweringPreparePass> {
 
   void setASTContext(clang::ASTContext *c) {
     astCtx = c;
+    // Return X86 ABI if input is CIR
+    // cxxABI would not be required in the new fatbin registration pass
+    if (astCtx == nullptr) {
+      cxxABI.reset(cir::LoweringPrepareCXXABI::createX86ABI(/*is64bit=*/true));
+      return;
+    }
     const clang::TargetInfo &target = c->getTargetInfo();
     auto abiStr = target.getABI();
     switch (c->getCXXABIKind()) {
@@ -196,8 +202,20 @@ struct LoweringPreparePass : public LoweringPrepareBase<LoweringPreparePass> {
   llvm::SmallVector<mlir::Attribute, 4> globalAnnotations;
 };
 
-std::string getCUDAPrefix(clang::ASTContext *astCtx) {
-  if (astCtx->getLangOpts().HIP)
+bool isHIP(ModuleOp module) {
+  SourceLanguageAttr r = module->getAttrOfType<cir::SourceLanguageAttr>(
+      CIRDialect::getSourceLanguageAttrName());
+  return r.isHIP();
+}
+
+bool isCUDA(ModuleOp module) {
+  SourceLanguageAttr r = module->getAttrOfType<cir::SourceLanguageAttr>(
+      CIRDialect::getSourceLanguageAttrName());
+  return r.isCUDA();
+}
+
+std::string getCUDAPrefix(ModuleOp module) {
+  if (isHIP(module))
     return "hip";
   return "cuda";
 }
@@ -995,10 +1013,10 @@ void LoweringPreparePass::buildCXXGlobalInitFunc() {
 }
 
 void LoweringPreparePass::buildCUDAModuleCtor() {
-  if (astCtx->getLangOpts().HIP)
+  if (isHIP(theModule))
     assert(!cir::MissingFeatures::hipModuleCtor());
-  if (astCtx->getLangOpts().GPURelocatableDeviceCode)
-    llvm_unreachable("NYI");
+  // if (astCtx->getLangOpts().GPURelocatableDeviceCode)
+  //   llvm_unreachable("NYI");
 
   // For CUDA without -fgpu-rdc, it's safe to stop generating ctor
   // if there's nothing to register.
@@ -1010,7 +1028,7 @@ void LoweringPreparePass::buildCUDAModuleCtor() {
   auto cudaBinaryHandleAttr =
       theModule->getAttr(CIRDialect::getCUDABinaryHandleAttrName());
   if (!cudaBinaryHandleAttr) {
-    if (astCtx->getLangOpts().HIP)
+    if (isHIP(theModule))
       assert(!cir::MissingFeatures::hipModuleCtor());
     return;
   }
@@ -1020,10 +1038,9 @@ void LoweringPreparePass::buildCUDAModuleCtor() {
   constexpr unsigned cudaFatMagic = 0x466243b1;
   constexpr unsigned hipFatMagic = 0x48495046; // "HIPF"
 
-  auto cudaPrefix = getCUDAPrefix(astCtx);
+  auto cudaPrefix = getCUDAPrefix(theModule);
 
-  const unsigned fatMagic =
-      astCtx->getLangOpts().HIP ? hipFatMagic : cudaFatMagic;
+  const unsigned fatMagic = isHIP(theModule) ? hipFatMagic : cudaFatMagic;
 
   // MAC OS X needs special care, but we haven't supported that in CIR yet.
   assert(!cir::MissingFeatures::checkMacOSXTriple());
@@ -1052,10 +1069,10 @@ void LoweringPreparePass::buildCUDAModuleCtor() {
 
   // The section names are different for MAC OS X.
   llvm::StringRef fatbinConstName =
-      astCtx->getLangOpts().HIP ? ".hip_fatbin" : ".nv_fatbin";
+      isHIP(theModule) ? ".hip_fatbin" : ".nv_fatbin";
 
   llvm::StringRef fatbinSectionName =
-      astCtx->getLangOpts().HIP ? ".hipFatBinSegment" : ".nvFatBinSegment";
+      isHIP(theModule) ? ".hipFatBinSegment" : ".nvFatBinSegment";
 
   // Create a global variable with the contents of GPU binary.
   auto fatbinType =
@@ -1127,7 +1144,7 @@ void LoweringPreparePass::buildCUDAModuleCtor() {
   globalCtorList.emplace_back(moduleCtorName,
                               cir::DefaultGlobalCtorDtorPriority);
   builder.setInsertionPointToStart(moduleCtor.addEntryBlock());
-  if (astCtx->getLangOpts().HIP) {
+  if (isHIP(theModule)) {
     auto *entryBlock = builder.getInsertionBlock();
     auto *parent = builder.getInsertionBlock()->getParent();
     auto *ifBlock = builder.createBlock(parent);
@@ -1207,9 +1224,14 @@ void LoweringPreparePass::buildCUDAModuleCtor() {
   // From CUDA 10.1 onwards, we must call this function to end registration:
   //      void __cudaRegisterFatBinaryEnd(void **fatbinHandle);
   // This is CUDA-specific, so no need to use `addUnderscoredPrefix`.
+  llvm::StringRef sdkVersion = theModule
+                                   ->getAttrOfType<cir::SDKVersionAttr>(
+                                       CIRDialect::getSDKVersionAttrName())
+                                   .getVersion();
+  llvm::VersionTuple sdkVersionTuple;
+  sdkVersionTuple.tryParse(sdkVersion);
   if (clang::CudaFeatureEnabled(
-          astCtx->getTargetInfo().getSDKVersion(),
-          clang::CudaFeature::CUDA_USES_FATBIN_REGISTER_END)) {
+          sdkVersionTuple, clang::CudaFeature::CUDA_USES_FATBIN_REGISTER_END)) {
     cir::CIRBaseBuilderTy globalBuilder(getContext());
     globalBuilder.setInsertionPointToStart(theModule.getBody());
     FuncOp endFunc =
@@ -1247,7 +1269,7 @@ std::optional<FuncOp> LoweringPreparePass::buildCUDARegisterGlobals() {
   builder.setInsertionPointToStart(theModule.getBody());
 
   auto loc = theModule.getLoc();
-  auto cudaPrefix = getCUDAPrefix(astCtx);
+  auto cudaPrefix = getCUDAPrefix(theModule);
 
   auto voidTy = VoidType::get(&getContext());
   auto voidPtrTy = PointerType::get(voidTy);
@@ -1273,7 +1295,7 @@ std::optional<FuncOp> LoweringPreparePass::buildCUDARegisterGlobals() {
 void LoweringPreparePass::buildCUDARegisterGlobalFunctions(
     cir::CIRBaseBuilderTy &builder, FuncOp regGlobalFunc) {
   auto loc = theModule.getLoc();
-  auto cudaPrefix = getCUDAPrefix(astCtx);
+  auto cudaPrefix = getCUDAPrefix(theModule);
 
   auto voidTy = VoidType::get(&getContext());
   auto voidPtrTy = PointerType::get(voidTy);
@@ -1326,7 +1348,7 @@ void LoweringPreparePass::buildCUDARegisterGlobalFunctions(
     GlobalOp deviceFuncStr = makeConstantString(kernelName);
     mlir::Value deviceFunc = builder.createBitcast(
         builder.createGetGlobal(deviceFuncStr), voidPtrTy);
-    if (astCtx->getLangOpts().HIP) {
+    if (isHIP(theModule)) {
       auto funcHandle = cast<GlobalOp>(theModule.lookupSymbol(kernelName));
       mlir::Value hostFunc =
           builder.createBitcast(builder.createGetGlobal(funcHandle), voidPtrTy);
@@ -1355,7 +1377,7 @@ std::optional<FuncOp> LoweringPreparePass::buildHIPModuleDtor() {
   if (!theModule->getAttr(CIRDialect::getCUDABinaryHandleAttrName()))
     return {};
 
-  std::string prefix = getCUDAPrefix(astCtx);
+  std::string prefix = getCUDAPrefix(theModule);
 
   auto voidTy = VoidType::get(&getContext());
   auto voidPtrPtrTy = PointerType::get(PointerType::get(voidTy));
@@ -1414,7 +1436,7 @@ std::optional<FuncOp> LoweringPreparePass::buildHIPModuleDtor() {
 void LoweringPreparePass::buildCUDARegisterVars(cir::CIRBaseBuilderTy &builder,
                                                 FuncOp regGlobalFunc) {
   auto loc = theModule.getLoc();
-  auto cudaPrefix = getCUDAPrefix(astCtx);
+  auto cudaPrefix = getCUDAPrefix(theModule);
 
   auto voidTy = VoidType::get(&getContext());
   auto voidPtrTy = PointerType::get(voidTy);
@@ -1490,7 +1512,7 @@ std::optional<FuncOp> LoweringPreparePass::buildCUDAModuleDtor() {
   if (!theModule->getAttr(CIRDialect::getCUDABinaryHandleAttrName()))
     return {};
 
-  std::string prefix = getCUDAPrefix(astCtx);
+  std::string prefix = getCUDAPrefix(theModule);
 
   auto voidTy = VoidType::get(&getContext());
   auto voidPtrPtrTy = PointerType::get(PointerType::get(voidTy));
@@ -1842,7 +1864,8 @@ void LoweringPreparePass::runOnOp(Operation *op) {
 }
 
 void LoweringPreparePass::runOnOperation() {
-  assert(astCtx && "Missing ASTContext, please construct with the right ctor");
+  // assert(astCtx && "Missing ASTContext, please construct with the right
+  // ctor");
   auto *op = getOperation();
   if (isa<::mlir::ModuleOp>(op)) {
     theModule = cast<::mlir::ModuleOp>(op);
@@ -1861,7 +1884,10 @@ void LoweringPreparePass::runOnOperation() {
   for (auto *o : opsToTransform)
     runOnOp(o);
 
-  if (astCtx->getLangOpts().CUDA && !astCtx->getLangOpts().CUDAIsDevice) {
+  llvm::Triple triple(
+      theModule->getAttrOfType<StringAttr>(CIRDialect::getTripleAttrName())
+          .getValue());
+  if (isCUDA(theModule) && !(triple.isNVPTX() || triple.isAMDGPU())) {
     buildCUDAModuleCtor();
   }
 
