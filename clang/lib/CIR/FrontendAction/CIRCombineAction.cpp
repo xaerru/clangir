@@ -9,14 +9,153 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
 #include "clang/Basic/DiagnosticDriver.h"
 #include "clang/Basic/DiagnosticFrontend.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
 #include "clang/CodeGen/BackendUtil.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Demangle/Demangle.h"
+#include <optional>
 
 using namespace cir;
+using namespace mlir;
 using namespace clang;
+
+struct InferLaunchBoundsPass
+    : public PassWrapper<InferLaunchBoundsPass,
+                         OperationPass<ModuleOp>> {
+
+  void runOnOperation() override {
+    ModuleOp Module = getOperation();
+
+    // Store kernel name to max threads per block mapping
+    DenseMap<StringRef, int64_t> LaunchBounds;
+    auto Container = *Module.getOps<cir::OffloadContainerOp>().begin();
+
+    collectHostLaunches(Container.getHostModule().value(), LaunchBounds);
+    annotateKernels(Container.getDeviceModule().value(), LaunchBounds);
+  }
+
+  // For every launch find out max threads per block for each kernel
+  void collectHostLaunches(ModuleOp HostModule, DenseMap<StringRef, int64_t> &LaunchBounds) {
+      for (auto F : HostModule.getOps<cir::FuncOp>()) {
+        if (F.empty())
+            continue;
+
+        // Assume each __device_stub__* call follows a __cudaPushCallConfiguration call
+        std::optional<int64_t> CurMaxThreads = std::nullopt;
+        F.walk([&](cir::CallOp Call) {
+            auto Callee = Call.getCallee();
+            if (!Callee)
+                return;
+
+            std::string DemangledName = llvm::demangle(Callee.value());
+
+            // Get BlockDim from __cudaPushCallConfiguration's operand
+            if (DemangledName == "__cudaPushCallConfiguration") {
+                Value BlockDimVal = Call.getOperand(1);
+
+                auto MaxThreads = getMaxThreadsFromCudaPushCallConfig(BlockDimVal);
+                if (MaxThreads.has_value()) {
+                    CurMaxThreads = MaxThreads;
+                } else {
+                    CurMaxThreads = std::nullopt;
+                }
+            }
+
+            // If CurMaxThreads has a value maintain max for each kernel
+            if (StringRef(DemangledName).starts_with("__device_stub__")) {
+                auto K = cast<cir::CUDAKernelNameAttr>(Call.getExtraAttrs().getElements().get("cu.kernel_name"));
+                if (CurMaxThreads.has_value()) {
+                    int64_t NewMaxThreads = CurMaxThreads.value();
+                    CurMaxThreads = std::nullopt;
+                    if (LaunchBounds.contains(K.getKernelName())) {
+                        NewMaxThreads = std::max(LaunchBounds[K.getKernelName()], NewMaxThreads);
+                    }
+                    LaunchBounds[K.getKernelName()] = NewMaxThreads;
+                }
+            }
+        });
+      }
+  }
+
+  // Set kernel's extra attribute "max_threads_per_block" to the value found by collectHostLaunches
+  // Currently CUDA __launch_bounds__() is NYI in the incubator
+  void annotateKernels(ModuleOp HostModule, DenseMap<StringRef, int64_t> &LaunchBounds) {
+    for (auto F : HostModule.getOps<cir::FuncOp>()) {
+        if (F.empty())
+            continue;
+        if (F.getCallingConv() != cir::CallingConv::PTXKernel)
+            continue;
+        if (!LaunchBounds.contains(F.getName()))
+            continue;
+        int64_t MaxThreadsPerBlock = LaunchBounds[F.getName()];
+
+        mlir::OpBuilder Builder(F.getContext());
+        mlir::NamedAttrList NewAttrs(F.getExtraAttrs().getElements());
+        NewAttrs.set("max_threads_per_block", Builder.getI64IntegerAttr(MaxThreadsPerBlock));
+        F.setExtraAttrsAttr(
+            cir::ExtraFuncAttributesAttr::get(
+                F.getContext(),
+                mlir::DictionaryAttr::get(F.getContext(), NewAttrs)));
+    }
+  }
+
+  // Find dim3 constructor and get product of dimensions
+  std::optional<int64_t> getMaxThreadsFromCudaPushCallConfig(Value Arg) {
+    auto LoadOp = Arg.getDefiningOp<cir::LoadOp>();
+    if (!LoadOp) return std::nullopt;
+
+    Value Ptr = LoadOp.getAddr();
+
+    std::optional<int64_t> MaxThreadsPerBlock;
+    Ptr.getDefiningOp()->getBlock()->walk([&](cir::CallOp Dim3Call) {
+
+        auto C = Dim3Call.getCallee();
+        if (!C) return;
+
+        if (!C.value().contains("dim3"))
+            return;
+
+        if (Dim3Call.getOperand(0) != Ptr)
+            return;
+
+        auto X = getConstantInt(Dim3Call->getOperand(1));
+        auto Y = getConstantInt(Dim3Call->getOperand(2));
+        auto Z = getConstantInt(Dim3Call->getOperand(3));
+
+        if (X.has_value() && Y.has_value() && Z.has_value()) {
+            MaxThreadsPerBlock = X.value() * Y.value() * Z.value();
+        } else {
+            MaxThreadsPerBlock = std::nullopt;
+        }
+    });
+
+    return MaxThreadsPerBlock;
+  }
+
+  static std::optional<int64_t> getConstantInt(Value V) {
+    // Get past casts
+    while (auto Cast = V.getDefiningOp<cir::CastOp>())
+        V = Cast.getSrc();
+
+    // Return if constant
+    if (auto C = V.getDefiningOp<cir::ConstantOp>())
+        return C.getValueAttr<cir::IntAttr>().getSInt();
+
+    return std::nullopt;
+  }
+
+  StringRef getArgument() const final {
+    return "infer-launch-bounds";
+  }
+
+  StringRef getDescription() const final {
+    return "Infer GPU launch bounds from host call sites";
+  }
+};
 
 static mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>>
 loadModule(llvm::MemoryBufferRef MbRef, mlir::MLIRContext &mlirContext) {
@@ -210,6 +349,16 @@ void CIRCombineAction::ExecuteAction() {
   // (Cloning is simplest/robust for PR2.)
   IB.insert(HostCirModule->getOperation()->clone());
   IB.insert(DeviceCirModule->getOperation()->clone());
+
+  // Perform launch bounds inference
+  mlir::PassManager pm(mlirContext);
+  pm.addPass(std::make_unique<InferLaunchBoundsPass>());
+
+  if (failed(pm.run(Combined))) {
+    Diags.Report(clang::diag::err_fe_error_backend)
+        << "InferLaunchBoundsPass pass failed for combined CIR module";
+  }
+
   auto EmitCIR = [&](mlir::ModuleOp &mOp, StringRef Output) {
     std::error_code EC;
     llvm::raw_fd_ostream OS(Output, EC, llvm::sys::fs::OF_None);
