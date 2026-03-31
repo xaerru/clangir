@@ -72,9 +72,15 @@ struct InferLaunchBoundsPass
                     int64_t NewMaxThreads = CurMaxThreads.value();
                     CurMaxThreads = std::nullopt;
                     if (LaunchBounds.contains(K.getKernelName())) {
-                        NewMaxThreads = std::max(LaunchBounds[K.getKernelName()], NewMaxThreads);
+                        if (LaunchBounds[K.getKernelName()] != -1)
+                            LaunchBounds[K.getKernelName()] = std::max(LaunchBounds[K.getKernelName()], NewMaxThreads);
+                    } else {
+                        LaunchBounds[K.getKernelName()] = NewMaxThreads;
                     }
-                    LaunchBounds[K.getKernelName()] = NewMaxThreads;
+                } else {
+                    // For this launch, we can't determine max threads at compile time
+                    // Don't annotate this kernel
+                    LaunchBounds[K.getKernelName()] = -1;
                 }
             }
         });
@@ -92,6 +98,8 @@ struct InferLaunchBoundsPass
         if (!LaunchBounds.contains(F.getName()))
             continue;
         int64_t MaxThreadsPerBlock = LaunchBounds[F.getName()];
+        if (MaxThreadsPerBlock == -1)
+            continue;
 
         mlir::OpBuilder Builder(F.getContext());
         mlir::NamedAttrList NewAttrs(F.getExtraAttrs().getElements());
